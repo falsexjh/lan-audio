@@ -155,6 +155,18 @@ struct DesktopServiceConfig {
     transport_mode: TransportMode,
 }
 
+impl DesktopServiceConfig {
+    fn active_ports(&self) -> (u16, u16) {
+        match self.transport_mode {
+            TransportMode::WiFi => (self.ws_port, self.udp_port),
+            TransportMode::Usb { .. } => {
+                let defaults = ServerConfig::default();
+                (defaults.ws_bind.port(), defaults.udp_bind.port())
+            }
+        }
+    }
+}
+
 impl Default for DesktopServiceConfig {
     fn default() -> Self {
         let cfg = ServerConfig::default();
@@ -172,6 +184,43 @@ impl Default for DesktopServiceConfig {
             transport_mode: cfg.transport_mode,
         }
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ListenPorts {
+    ws_port: u16,
+    udp_port: u16,
+}
+
+impl ListenPorts {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.ws_port == 0 || self.udp_port == 0 || self.ws_port == self.udp_port {
+            return Err("Enter two different port numbers from 1 to 65535.");
+        }
+        Ok(())
+    }
+
+    fn apply(&self, config: &mut DesktopServiceConfig) {
+        config.ws_port = self.ws_port;
+        config.udp_port = self.udp_port;
+    }
+}
+
+fn listen_ports_path(app: &AppHandle) -> tauri::Result<PathBuf> {
+    Ok(app.path().app_config_dir()?.join("listen-ports.json"))
+}
+
+fn load_listen_ports(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let path = listen_ports_path(app).map_err(|err| err.to_string())?;
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let ports: ListenPorts = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+    ports.validate()?;
+    ports.apply(&mut state.inner.lock().expect("state lock").config);
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,6 +393,7 @@ fn get_desktop_snapshot(state: State<'_, AppState>) -> DesktopSnapshot {
             release_url: info.release_url.clone(),
         });
 
+    let (ws_port, udp_port) = cfg.active_ports();
     DesktopSnapshot {
         service_status: status,
         error_message: last_error,
@@ -359,9 +409,9 @@ fn get_desktop_snapshot(state: State<'_, AppState>) -> DesktopSnapshot {
         fallback_to_synthetic: cfg.fallback_to_synthetic,
         capture_dump_wav: cfg.capture_dump_wav,
         local_ip: local_ip.clone(),
-        ws_port: cfg.ws_port,
-        udp_port: cfg.udp_port,
-        connect_address: format!("ws://{}:{}", connect_host, cfg.ws_port),
+        ws_port,
+        udp_port,
+        connect_address: format!("ws://{connect_host}:{ws_port}"),
         connected_devices,
         recent_clients,
         connection_status,
@@ -515,7 +565,10 @@ fn export_support_bundle(state: State<'_, AppState>) -> Result<String, String> {
 #[tauri::command]
 fn get_connection_qr_svg(state: State<'_, AppState>) -> Result<String, String> {
     let snapshot = get_desktop_snapshot(state);
-    let uri = format!("lan-audio://{}:{}", snapshot.local_ip, snapshot.ws_port);
+    let uri = format!(
+        "lan-audio://{}:{}?udp={}",
+        snapshot.local_ip, snapshot.ws_port, snapshot.udp_port
+    );
     let code = qrcode::QrCode::new(uri.as_bytes()).map_err(|e| e.to_string())?;
     let svg = code
         .render::<qrcode::render::svg::Color<'_>>()
@@ -585,6 +638,44 @@ fn restart_service(state: State<'_, AppState>) -> Result<DesktopSnapshot, String
     stop_service_impl(&state, true)?;
     start_service_impl(&state)?;
     Ok(get_desktop_snapshot(state))
+}
+
+#[tauri::command]
+fn set_listen_ports(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ports: ListenPorts,
+) -> Result<(), String> {
+    ports.validate()?;
+    let mut guard = state.inner.lock().expect("state lock");
+    if !matches!(
+        guard.status,
+        ServiceStatus::NotStarted | ServiceStatus::Error
+    ) {
+        return Err("Stop streaming before changing ports.".into());
+    }
+
+    if !matches!(guard.config.transport_mode, TransportMode::WiFi) {
+        return Err("Switch to Wi-Fi mode to change Wi-Fi ports.".into());
+    }
+    let path = listen_ports_path(&app).map_err(|err| err.to_string())?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    let data = serde_json::to_vec(&ports).map_err(|err| err.to_string())?;
+    let temporary_path = path.with_extension("json.tmp");
+    fs::write(&temporary_path, data).map_err(|err| err.to_string())?;
+    fs::rename(&temporary_path, &path).map_err(|err| err.to_string())?;
+
+    ports.apply(&mut guard.config);
+    push_log(
+        &state.logs,
+        format!(
+            "listen ports updated: control={}, audio={}",
+            ports.ws_port, ports.udp_port
+        ),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -751,8 +842,9 @@ fn build_server_config(cfg: &DesktopServiceConfig) -> Result<ServerConfig, Strin
         TransportMode::WiFi => "0.0.0.0",
         TransportMode::Usb { .. } => "127.0.0.1",
     };
-    server.ws_bind = parse_bind(bind_host, cfg.ws_port)?;
-    server.udp_bind = parse_bind(bind_host, cfg.udp_port)?;
+    let (ws_port, udp_port) = cfg.active_ports();
+    server.ws_bind = parse_bind(bind_host, ws_port)?;
+    server.udp_bind = parse_bind(bind_host, udp_port)?;
     Ok(server)
 }
 
@@ -1071,6 +1163,9 @@ pub fn run() {
         })
         .setup(|app| {
             let state = app.state::<AppState>();
+            if let Err(err) = load_listen_ports(app.handle(), &state) {
+                push_log(&state.logs, format!("could not load listen ports: {err}"));
+            }
             spawn_silent_startup_update_check(app.handle(), Arc::clone(&state.update_state));
             setup_tray_menu(app)?;
             Ok(())
@@ -1082,6 +1177,7 @@ pub fn run() {
             stop_service,
             restart_service,
             update_service_settings,
+            set_listen_ports,
             list_adb_devices,
             enable_usb_mode,
             disable_usb_mode,

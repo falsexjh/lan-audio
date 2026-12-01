@@ -204,7 +204,7 @@
         padding: 4px 0;
         font-size: 13px;
       }
-      .field select {
+      .field select, .field input[type="number"] {
         background: var(--panel);
         color: var(--text);
         border: 1px solid rgba(255,255,255,0.14);
@@ -214,8 +214,12 @@
         min-width: 130px;
         cursor: pointer;
       }
-      .field select:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
-      .field select:disabled { opacity: 0.5; cursor: not-allowed; }
+      .field input[type="number"] { width: 100px; min-width: 0; cursor: text; }
+      .field select:focus, .field input[type="number"]:focus {
+        outline: 1px solid var(--accent);
+        border-color: var(--accent);
+      }
+      .field select:disabled, .field input[type="number"]:disabled { opacity: 0.5; cursor: not-allowed; }
       .field-toggle {
         display: flex;
         align-items: center;
@@ -529,6 +533,24 @@
         </label>
       </div>
 
+      <details class="card debug" id="portsPanel">
+        <summary id="portsSummary">▸ Wi-Fi 连接端口</summary>
+        <form id="portsForm">
+          <label class="field">
+            <span id="controlPortLabel">控制端口（TCP）</span>
+            <input type="number" id="controlPortInput" min="1" max="65535" step="1" required disabled>
+          </label>
+          <label class="field">
+            <span id="audioPortLabel">音频端口（UDP）</span>
+            <input type="number" id="audioPortInput" min="1" max="65535" step="1" required disabled>
+          </label>
+          <div class="debug-actions">
+            <button id="savePortsBtn" type="submit" disabled>保存端口</button>
+          </div>
+          <p id="portsMessage" class="muted" role="status"></p>
+        </form>
+      </details>
+
       <!-- USB Panel -->
       <div class="card" id="usbPanel">
         <div class="section-title" id="usbTitle">USB 模式(adb)</div>
@@ -670,6 +692,13 @@
           data_plane_v2_header: 'V2 Header',
           headlineNoDevice: '{state} · 无设备',
           headlineWithDevice: '{state} · {count} 台设备',
+          portsSummary: '▸ Wi-Fi 连接端口',
+          controlPortLabel: '控制端口（TCP）',
+          audioPortLabel: '音频端口（UDP）',
+          savePorts: '保存端口',
+          stopToEditPorts: '停止推流后可修改端口。',
+          differentPorts: '控制端口和音频端口必须不同。',
+          portsSaved: '端口已保存。启动推流后，在安卓端重新选择自动发现的电脑。',
           debugSummary: '▸ 高级信息',
           debugMetaDataPlane: '数据面',
           debugMetaCodec: 'Codec',
@@ -783,6 +812,13 @@
           data_plane_v2_header: 'V2 Header',
           headlineNoDevice: '{state} · no device',
           headlineWithDevice: '{state} · {count} device(s)',
+          portsSummary: '▸ Wi-Fi connection ports',
+          controlPortLabel: 'Control port (TCP)',
+          audioPortLabel: 'Audio port (UDP)',
+          savePorts: 'Save ports',
+          stopToEditPorts: 'Stop streaming to change ports.',
+          differentPorts: 'The control and audio ports must be different.',
+          portsSaved: 'Ports saved. Start streaming, then select this PC again from the Android discovery list.',
           debugSummary: '▸ Advanced',
           debugMetaDataPlane: 'Data Plane',
           debugMetaCodec: 'Codec',
@@ -836,6 +872,8 @@
         adbDevices: [],
         lastAdbRefreshAt: 0,
         qrKey: '',
+        portsMessageKey: '',
+        portsError: '',
       };
 
       function t(key) {
@@ -889,11 +927,14 @@
       function firewallGuidanceForMessage(raw) {
         if (!raw) return null;
         const message = String(raw).toLowerCase();
+        const { ws_port, udp_port, transport_mode } = state.snapshot ?? {};
+        const audioProtocol = transport_mode === 'usb' ? 'TCP' : 'UDP';
+        const ports = ws_port && udp_port ? `TCP ${ws_port} / ${audioProtocol} ${udp_port}` : '';
         const firewallSteps =
           'Windows 防火墙放行步骤 / Windows Firewall steps:\n' +
           '1. 打开 Windows Defender 防火墙 / Open Windows Defender Firewall\n' +
           '2. 入站规则 -> 新建规则 / Inbound Rules -> New Rule\n' +
-          '3. 端口 39991, TCP+UDP, 允许连接 / Allow TCP+UDP port 39991';
+          `3. 允许当前连接端口 / Allow the configured ports ${ports}`;
         if (message.includes('connection refused') || message.includes('econnrefused') || message.includes('refused')) {
           return {
             title: state.lang === 'zh'
@@ -905,8 +946,8 @@
         if (message.includes('timeout') || message.includes('timed out') || message.includes('etimedout')) {
           return {
             title: state.lang === 'zh'
-              ? '设备不在同一局域网, 或 PC 防火墙未放行 UDP/TCP 39991'
-              : 'Device is not on the same LAN or Windows Firewall blocks UDP/TCP 39991',
+              ? '设备不在同一局域网，或 PC 防火墙拦截了当前端口'
+              : 'Device is not on the same LAN or Windows Firewall blocks the configured ports',
             body: firewallSteps,
           };
         }
@@ -1063,6 +1104,10 @@
         document.getElementById('updateBannerBtn').textContent = t('updateBannerBtn');
         document.getElementById('copyAddrBtn').textContent = t('copy');
         document.getElementById('qrTitle').textContent = t('qrTitle');
+        document.getElementById('portsSummary').textContent = t('portsSummary');
+        document.getElementById('controlPortLabel').textContent = t('controlPortLabel');
+        document.getElementById('audioPortLabel').textContent = t('audioPortLabel');
+        document.getElementById('savePortsBtn').textContent = t('savePorts');
         document.getElementById('debugSummary').textContent = t('debugSummary');
         document.getElementById('groupTx').textContent = t('groupTx');
         document.getElementById('groupCapture').textContent = t('groupCapture');
@@ -1102,7 +1147,50 @@
         }
       }
 
+      function renderPorts(snapshot, previous) {
+        const isWifi = snapshot.transport_mode === 'wifi';
+        document.getElementById('portsPanel').style.display = isWifi ? '' : 'none';
+        const control = document.getElementById('controlPortInput');
+        const audio = document.getElementById('audioPortInput');
+        if (snapshot.ws_port !== previous?.ws_port || snapshot.udp_port !== previous?.udp_port) {
+          control.value = snapshot.ws_port;
+          audio.value = snapshot.udp_port;
+        }
+
+        const canEdit = isWifi && ['not_started', 'error'].includes(snapshot.service_status);
+        const disabled = state.busy || !canEdit;
+        control.disabled = disabled;
+        audio.disabled = disabled;
+        document.getElementById('savePortsBtn').disabled = disabled;
+        const message = document.getElementById('portsMessage');
+        if (!canEdit) {
+          message.textContent = t('stopToEditPorts');
+        } else {
+          message.textContent = state.portsError || (state.portsMessageKey ? t(state.portsMessageKey) : '');
+        }
+      }
+
+      async function savePorts(event) {
+        event.preventDefault();
+        const ws_port = document.getElementById('controlPortInput').valueAsNumber;
+        const udp_port = document.getElementById('audioPortInput').valueAsNumber;
+        state.portsError = '';
+        state.portsMessageKey = '';
+        if (ws_port === udp_port) {
+          state.portsMessageKey = 'differentPorts';
+        } else {
+          try {
+            await call('set_listen_ports', { ports: { ws_port, udp_port } });
+            state.portsMessageKey = 'portsSaved';
+          } catch (error) {
+            state.portsError = String(error);
+          }
+        }
+        if (state.snapshot) renderPorts(state.snapshot, state.snapshot);
+      }
+
       function renderSnapshot(snapshot) {
+        renderPorts(snapshot, state.snapshot);
         state.snapshot = snapshot;
         const runtime = runtimeSnapshot(snapshot);
         const runtimeMetrics = runtime.metrics || {};
@@ -1294,7 +1382,7 @@
 
       async function renderConnectionQr(snapshot) {
         const panel = document.getElementById('qrPanel');
-        const uri = `lan-audio://${snapshot.local_ip}:${snapshot.ws_port}`;
+        const uri = `lan-audio://${snapshot.local_ip}:${snapshot.ws_port}?udp=${snapshot.udp_port}`;
         if (snapshot.service_status !== 'running') {
           panel.classList.remove('visible');
           state.qrKey = '';
@@ -1421,6 +1509,14 @@
           const action = document.getElementById('primaryActionBtn').dataset.action;
           if (action === 'start') await call('start_service');
           if (action === 'stop') await call('stop_service');
+        });
+
+        const portsForm = document.getElementById('portsForm');
+        portsForm.addEventListener('submit', savePorts);
+        portsForm.addEventListener('input', () => {
+          state.portsMessageKey = '';
+          state.portsError = '';
+          if (state.snapshot) renderPorts(state.snapshot, state.snapshot);
         });
 
         // Select-driven settings (data plane derived from codec)
