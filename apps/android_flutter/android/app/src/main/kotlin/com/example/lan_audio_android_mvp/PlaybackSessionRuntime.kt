@@ -50,8 +50,15 @@ class PlaybackSessionRuntime(
     private var noisyRegistered = false
     private var audioStarted = false
     private var audioInit = false
+    private var useAudioTrackAfterStall = false
+    private val outputHealthGate = IntervalGate(1_000L)
+    private val outputProgress = PlaybackOutputProgress()
+    private val outputIdle = PlaybackOutputIdle()
+    private val mediaHealthGate = IntervalGate(1_000L)
+    private var nextMediaReconnectAtMs = 0L
     private var lastSeq: Long? = null
     private var udpLoss: Int = 0
+    @Volatile
     private var streamGeneration: Long = 0
     private var silenceFillCount: Int = 0
     private var sinkSilenceFillTotal: Int = 0
@@ -140,6 +147,7 @@ class PlaybackSessionRuntime(
         reconnectAttemptCount = 0
         reconnectTotalCount = 0
         stopStreamAndAudio()
+        nextMediaReconnectAtMs = 0L
         val generation = ++streamGeneration
 
         if (!requestAudioFocus()) {
@@ -853,6 +861,14 @@ class PlaybackSessionRuntime(
 
     private fun playoutTick() {
         val now = SystemClock.elapsedRealtime()
+        if (now >= nextMediaReconnectAtMs && mediaHealthGate.shouldRun(now) &&
+            stateStore.current().connectionState == "connected" &&
+            (streamManager?.audioPacketIdleMs(now) ?: 0L) >= MEDIA_IDLE_TIMEOUT_MS
+        ) {
+            nextMediaReconnectAtMs = now + MEDIA_RECONNECT_COOLDOWN_MS
+            scheduleReconnect("audio_packet_timeout")
+            return
+        }
         if (playbackStateStableSinceMs == 0L) {
             playbackStateStableSinceMs = now
         }
@@ -874,7 +890,10 @@ class PlaybackSessionRuntime(
         if (frame == null) {
             consecutivePlayoutHits = 0
             consecutivePlayoutMisses += 1
-            val audioStats = withPlaybackSinkLock { playbackSink.stats() }
+            val audioStats = withPlaybackSinkLock {
+                if (!outputIdle.shouldWrite(null, now)) closeIdlePlaybackOutput()
+                playbackSink.stats()
+            }
             updateSilenceFillAccounting(audioStats.silenceFillTotal.toInt(), now)
             oboeUnderrunCount = audioStats.underrunTotal
             val audioQueuedMs = audioStats.reportedLatencyMs ?: framesToMs(audioStats.nativeQueuedAudioFrames)
@@ -937,19 +956,13 @@ class PlaybackSessionRuntime(
         consecutiveEmptyQueueMisses = 0
         bufferingCandidateSinceMs = 0
         consecutivePlayoutHits += 1
-        lastAudioFormat = ActiveAudioFormat(
+        val format = ActiveAudioFormat(
             sampleRate = frame.sampleRate,
             channels = frame.channels,
             frameSamplesPerChannel = frame.frameDurationMs * frame.sampleRate / 1000,
         )
+        lastAudioFormat = format
 
-        if (!audioInit) {
-            Log.i(logTag, "init AudioTrack sr=${frame.sampleRate} ch=${frame.channels}")
-            withPlaybackSinkLock {
-                initPlaybackSink(lastAudioFormat!!)
-                audioInit = true
-            }
-        }
         val preWriteAudioQueuedMs = stateStore.current().metrics.audioTrackQueuedMs
         val writeBatch = collectWritePayload(
             first = frame,
@@ -959,6 +972,28 @@ class PlaybackSessionRuntime(
         loudnessNormalizer.configure(frame.sampleRate, frame.channels)
         val processedPayload = loudnessNormalizer.process(writeBatch.payload, now)
         val audioStats = withPlaybackSinkLock {
+            if (!outputIdle.shouldWrite(processedPayload, now)) {
+                closeIdlePlaybackOutput()
+                return@withPlaybackSinkLock playbackSink.stats()
+            }
+            if (!audioInit) {
+                Log.i(logTag, "audio_output_open_for_pcm sr=${format.sampleRate} ch=${format.channels}")
+                initPlaybackSink(format)
+                audioInit = true
+            }
+            val oboe = playbackSink as? OboeAudioTrackController
+            if (audioStarted && oboe != null && outputHealthGate.shouldRun(now) &&
+                outputProgress.isStalled(oboe.callbackCount(), now)
+            ) {
+                Log.w(logTag, "oboe_callback_stalled: switching output to AudioTrack")
+                stateStore.update { it.copy(recentLog = "oboe_callback_stalled") }
+                useAudioTrackAfterStall = true
+                audioStarted = false
+                audioInit = false
+                oboe.release()
+                initPlaybackSink(format)
+                audioInit = true
+            }
             if (!audioStarted) {
                 playbackSink.start()
                 audioStarted = true
@@ -1143,6 +1178,7 @@ class PlaybackSessionRuntime(
                 playbackSink = createPlaybackSink()
                 audioInit = false
                 audioStarted = false
+                outputIdle.reset()
             }
             opusDecoder.release()
             jitterBuffer.clear()
@@ -1171,6 +1207,7 @@ class PlaybackSessionRuntime(
                             error = null,
                         )
                     }
+                    ensurePlayoutLoop()
                 }
 
                 override fun onWsDisconnected(reason: String) {
@@ -1289,6 +1326,8 @@ class PlaybackSessionRuntime(
             playbackSink = createPlaybackSink()
             audioInit = false
             audioStarted = false
+            outputIdle.reset()
+            useAudioTrackAfterStall = false
         }
         currentPacketCodecLabel = "pcm16"
         lastAudioFormat = null
@@ -1667,8 +1706,18 @@ class PlaybackSessionRuntime(
         }
     }
 
+    // Called under playbackSinkLock. Leave the stream and decoder running.
+    private fun closeIdlePlaybackOutput() {
+        if (!audioInit) return
+        playbackSink.stop()
+        playbackSink.release()
+        audioInit = false
+        audioStarted = false
+        Log.i(logTag, "audio_output_closed_for_silence")
+    }
+
     private fun initPlaybackSink(format: ActiveAudioFormat) {
-        val preferredSink = createPlaybackSink()
+        val preferredSink = if (useAudioTrackAfterStall) AudioTrackController() else createPlaybackSink()
         val initializedSink = try {
             preferredSink.init(
                 sampleRate = format.sampleRate,
@@ -1699,6 +1748,8 @@ class PlaybackSessionRuntime(
             }
         }
         playbackSink = initializedSink
+        outputHealthGate.reset()
+        outputProgress.reset()
         playbackSink.setQueueSoftCapFrames(msToFrames(options.audioQueueSoftCapMs))
         playbackSink.setEqSettings(eqSettings)
         stateStore.update {
@@ -1746,11 +1797,12 @@ class PlaybackSessionRuntime(
         try {
             withPlaybackSinkLock {
                 shouldResumeOnNextWrite = audioStarted || streamManager != null
-                playbackSink.stop()
-                playbackSink.release()
-                initPlaybackSink(format)
-                audioInit = true
-                audioStarted = false
+                if (audioInit) {
+                    playbackSink.stop()
+                    playbackSink.release()
+                    initPlaybackSink(format)
+                    audioStarted = false
+                }
             }
             if (resetJitterState) {
                 resetJitterAfterModeSwitch(reason)
@@ -2135,6 +2187,8 @@ class PlaybackSessionRuntime(
         private const val BALANCED_RX_FRAMES_FLOOR = 48.0
         private const val RX_FPS_SMOOTHING_ALPHA = 0.25
         private const val HIGH_QUALITY_PREFILL_MAX_WAIT_MS = 500L
+        private const val MEDIA_IDLE_TIMEOUT_MS = 8_000L
+        private const val MEDIA_RECONNECT_COOLDOWN_MS = 30_000L
     }
 
     private fun reconnectDelayMs(attemptNumber: Int): Long {

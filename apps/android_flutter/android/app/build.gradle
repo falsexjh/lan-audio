@@ -81,7 +81,7 @@ android {
             signingConfig(isPerfBuild ? signingConfigs.debug : signingConfigs.release)
             if (isPerfBuild) {
                 applicationIdSuffix '.perf'
-                versionNameSuffix '-perf3'
+                versionNameSuffix '-perf6'
                 // Flutter's default native filters include all supported ABIs.
                 // Keep JNI libraries aligned with the selected Flutter engine.
                 def abiMap = ['android-arm': 'armeabi-v7a', 'android-arm64': 'arm64-v8a', 'android-x64': 'x86_64']

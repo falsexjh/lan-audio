@@ -6,6 +6,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.os.Build
 import org.json.JSONObject
@@ -75,7 +76,12 @@ class StreamSessionManager(
     private var pingExecutor: ScheduledExecutorService? = null
     private val pingSeq = AtomicInteger(0)
     private val pingSentAt = ConcurrentHashMap<Int, Long>()
+    @Volatile
     private var wsReady = false
+    @Volatile
+    private var mediaReadyAtMs = 0L
+    @Volatile
+    private var lastMediaPacketAtMs = 0L
     private var currentAudioMode: String = PlaybackModeProfiles.normalize(initialAudioMode)
     private var connectedClients: Int = 0
     private val recentRttMs = ArrayDeque<Int>()
@@ -119,6 +125,17 @@ class StreamSessionManager(
         okHttpClient.dispatcher.executorService.shutdown()
         okHttpClient.connectionPool.evictAll()
         wsReady = false
+    }
+
+    fun audioPacketIdleMs(nowMs: Long): Long {
+        if (!wsReady) return 0L
+        return (nowMs - maxOf(mediaReadyAtMs, lastMediaPacketAtMs)).coerceAtLeast(0L)
+    }
+
+    private fun deliverAudioPacket(packet: LasPacket) {
+        // Valid silence packets also show that the audio connection is alive.
+        lastMediaPacketAtMs = SystemClock.elapsedRealtime()
+        callback.onUdpPacket(packet)
     }
 
     fun setAudioMode(
@@ -176,7 +193,7 @@ class StreamSessionManager(
                         packet.length = buffer.size
                         socket.receive(packet)
                         val las = LasPacketParser.parse(packet.data, packet.offset, packet.length) ?: continue
-                        callback.onUdpPacket(las)
+                        deliverAudioPacket(las)
                     } catch (_: SocketTimeoutException) {
                         continue
                     } catch (_: Throwable) {
@@ -229,7 +246,7 @@ class StreamSessionManager(
                             val raw = ByteArray(frameLen)
                             input.readFully(raw)
                             val las = LasPacketParser.parse(raw) ?: continue
-                            callback.onUdpPacket(las)
+                            deliverAudioPacket(las)
                         } catch (_: SocketTimeoutException) {
                             continue
                         }
@@ -336,10 +353,7 @@ class StreamSessionManager(
                                     capabilities,
                                     transportType,
                                 )
-                                if (!wsReady) {
-                                    wsReady = true
-                                    callback.onWsConnected()
-                                }
+                                markControlReady()
                                 callback.onLog("v2_hello_ack")
                             }
                             "server_info" -> {
@@ -402,10 +416,7 @@ class StreamSessionManager(
                             }
                             "server_welcome" -> {
                                 // Legacy fallback path: keep compatibility with pre-v2 server.
-                                if (!wsReady) {
-                                    wsReady = true
-                                    callback.onWsConnected()
-                                }
+                                markControlReady()
                             }
                             else -> {
                                 // no-op for unknown or metrics/pong messages
@@ -438,6 +449,14 @@ class StreamSessionManager(
                 }
             },
         )
+    }
+
+    private fun markControlReady() {
+        if (!wsReady) {
+            mediaReadyAtMs = SystemClock.elapsedRealtime()
+            wsReady = true
+            callback.onWsConnected()
+        }
     }
 
     private fun startPingLoop() {

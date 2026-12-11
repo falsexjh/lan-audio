@@ -277,6 +277,12 @@ Java_com_example_lan_1audio_1android_1mvp_OboeAudioTrackController_nativePushPcm
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_example_lan_1audio_1android_1mvp_OboeAudioTrackController_nativeGetCallbackCount(
+    JNIEnv *, jobject) {
+    return g_sink != nullptr ? static_cast<jlong>(g_sink->getCallbackCount()) : 0;
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_example_lan_1audio_1android_1mvp_OboeAudioTrackController_nativeGetSilenceFill(
     JNIEnv *, jobject) {

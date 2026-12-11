@@ -14,7 +14,6 @@ import android.support.v4.media.session.PlaybackStateCompat
 import android.os.Build
 import android.os.Binder
 import android.os.IBinder
-import android.os.PowerManager
 import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
@@ -35,7 +34,6 @@ class PlaybackForegroundService : MediaSessionService() {
     private var mediaSessionCompat: MediaSessionCompat? = null
     private var player: ExoPlayer? = null
     private var foregroundStarted = false
-    private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var explicitStopRequested = false
     private var lastNotificationAtMs = 0L
@@ -136,7 +134,7 @@ class PlaybackForegroundService : MediaSessionService() {
                     }
                     explicitStopRequested = false
                     persistTarget(host, wsPort, udpPort, serverName, transportMode)
-                    acquirePlaybackLocks()
+                    acquirePlaybackWifiLock()
                     Log.i(logTag, "startPlayback target=$serverName host=$host ws=$wsPort udp=$udpPort transport=$transportMode")
                     sessionController.startPlayback(
                         PlaybackTarget(
@@ -160,7 +158,7 @@ class PlaybackForegroundService : MediaSessionService() {
             }
 
             PlaybackActions.ACTION_RECONNECT -> {
-                acquirePlaybackLocks()
+                acquirePlaybackWifiLock()
                 val reason = intent.getStringExtra(PlaybackActions.EXTRA_REASON) ?: "notification_reconnect"
                 Log.i(logTag, "manual reconnect requested reason=$reason")
                 if (sessionController.hasActiveTarget()) {
@@ -265,7 +263,7 @@ class PlaybackForegroundService : MediaSessionService() {
             schedulePlaybackRestore("service_destroyed")
         }
         sessionController.destroy()
-        releasePlaybackLocks()
+        releasePlaybackWifiLock()
         mediaSessionCompat?.release()
         mediaSessionCompat = null
         mediaSession?.release()
@@ -393,7 +391,7 @@ class PlaybackForegroundService : MediaSessionService() {
         explicitStopRequested = true
         clearPersistedTarget()
         sessionController.stopPlayback(reason)
-        releasePlaybackLocks()
+        releasePlaybackWifiLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -553,18 +551,7 @@ class PlaybackForegroundService : MediaSessionService() {
 
     fun isMicActive(): Boolean = micActive
 
-    private fun acquirePlaybackLocks() {
-        if (wakeLock?.isHeld != true) {
-            val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            if (powerManager != null) {
-                val lock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lan_audio:playback")
-                lock.setReferenceCounted(false)
-                lock.acquire()
-                wakeLock = lock
-                Log.i(logTag, "PARTIAL_WAKE_LOCK acquired")
-            }
-        }
-
+    private fun acquirePlaybackWifiLock() {
         if (wifiLock?.isHeld != true) {
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (wifiManager != null) {
@@ -580,16 +567,7 @@ class PlaybackForegroundService : MediaSessionService() {
         }
     }
 
-    private fun releasePlaybackLocks() {
-        try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
-        } catch (_: Throwable) {
-        } finally {
-            wakeLock = null
-        }
-
+    private fun releasePlaybackWifiLock() {
         try {
             if (wifiLock?.isHeld == true) {
                 wifiLock?.release()
@@ -598,7 +576,7 @@ class PlaybackForegroundService : MediaSessionService() {
         } finally {
             wifiLock = null
         }
-        Log.i(logTag, "playback locks released")
+        Log.i(logTag, "playback WifiLock released")
     }
 
     private fun persistTarget(
@@ -638,7 +616,7 @@ class PlaybackForegroundService : MediaSessionService() {
             return false
         }
         explicitStopRequested = false
-        acquirePlaybackLocks()
+        acquirePlaybackWifiLock()
         val target = PlaybackTarget(
             host = host,
             wsPort = prefs.getInt(KEY_WS_PORT, 39991),

@@ -164,6 +164,8 @@ class OboeAudioTrackController : PlaybackAudioSink {
         )
     }
 
+    fun callbackCount(): Long = nativeGetCallbackCount()
+
     override fun backendLabel(options: PlaybackOptions): String {
         return if (options.preferLowLatencyPath) "oboe_callback_low_latency" else "oboe_callback"
     }
@@ -223,6 +225,7 @@ class OboeAudioTrackController : PlaybackAudioSink {
     private external fun nativeOpen(sampleRate: Int, channelCount: Int): Boolean
     private external fun nativeClose()
     private external fun nativePushPcm(pcmBytes: ByteArray, frames: Int): Boolean
+    private external fun nativeGetCallbackCount(): Long
     private external fun nativeGetSilenceFill(): Int
     private external fun nativeGetUnderrunCount(): Int
     private external fun nativeGetRingBufferLevelFrames(): Int
